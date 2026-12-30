@@ -124,3 +124,61 @@ def test_pagination_stats_and_tenant_isolation():
     assert client.get("/stats", headers=other).json()["member_count"] == 1
     assert client.get("/members/E0", headers=other).status_code == 404
     assert client.get("/members/UNKNOWN", headers=H).status_code == 404
+
+
+def test_v2_partial_delta_and_consent_mapping():
+    ingest("v1a", "enrollment", [dict(
+        PAT_ENROLL, member_id="SYN-M-918193", member_key="SYN-M-918193",
+        preferred_language="en", outreach_consent="granted",
+        source_updated_at="2026-12-28T09:20:00Z")])
+    r = ingest("v2a", "enrollment", [{
+        "member_id": "SYN-M-918193", "schema_version": "v2",
+        "source_updated_at": "2026-12-29T09:20:00Z",
+        "language_pref": "es", "contact": {"phone": "555-010-4471"},
+        "consent": {"outreach": {"status": "withdrawn"}},
+        "risk": {"tier": "3"}, "gaps": {"open": ["diabetes_hba1c_overdue"]},
+        "enrollment": {"status": "active"},
+        "last_contact": {"at": "2026-12-29T09:00:00Z", "outcome": "reached"},
+    }])
+    assert r.json()["updated"] == 1
+    m = client.get("/members/SYN-M-918193", headers=H).json()
+    assert m["language_pref"] == "es"
+    assert m["phone"] == "555-010-4471"
+    assert m["outreach_consent"] == "revoked"
+    assert m["risk_tier"] == 3
+    assert m["open_gaps"] == ["diabetes_hba1c_overdue"]
+    assert m["full_name"] == "Patricia Smith"  # partial delta blanks nothing
+
+
+def test_v1_v2_conflict_newest_source_updated_at_wins():
+    ingest("v2a", "clinic", [{
+        "member_id": "SYN-M-885810", "schema_version": "v2",
+        "source_updated_at": "2026-12-29T09:20:00Z",
+        "language_pref": "es", "risk": {"tier": "3"}}])
+    # Older v1 overlap row must not overwrite newer v2 values.
+    ingest("v1a", "enrollment", [{
+        "member_key": "SYN-M-885810", "full_name": "Sam Ortiz",
+        "preferred_language": "en", "risk_tier": 1,
+        "source_updated_at": "2026-12-27T09:20:00Z"}])
+    m = client.get("/members/SYN-M-885810", headers=H).json()
+    assert m["language_pref"] == "es" and m["risk_tier"] == 3
+    assert m["full_name"] == "Sam Ortiz"
+    # Newer v1 wins over older v2.
+    ingest("v1b", "enrollment", [{
+        "member_key": "SYN-M-885810", "full_name": "Sam Ortiz",
+        "preferred_language": "en",
+        "source_updated_at": "2026-12-30T09:20:00Z"}])
+    m = client.get("/members/SYN-M-885810", headers=H).json()
+    assert m["language_pref"] == "en"
+
+
+def test_duplicate_v2_delta_replay():
+    delta = {"member_id": "SYN-M-885810", "schema_version": "v2",
+             "source_updated_at": "2026-12-29T09:20:00Z",
+             "risk": {"tier": "3"}}
+    ingest("d1", "clinic", [delta])
+    r = ingest("d1", "clinic", [delta])  # same batch replay
+    assert r.json()["duplicates_skipped"] == 1
+    r = ingest("d2", "clinic", [delta])  # same delta, new batch
+    assert r.json()["duplicates_skipped"] == 1
+    assert client.get("/stats", headers=H).json()["member_count"] == 1
