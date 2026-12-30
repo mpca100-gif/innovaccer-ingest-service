@@ -26,6 +26,7 @@ docker run -p 8000:8000 ingest-service
 ```
 
 Interactive API docs: `GET /docs`.
+Health check: `curl http://localhost:8000/health`.
 
 ## API
 
