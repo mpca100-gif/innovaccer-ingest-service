@@ -43,6 +43,8 @@ GOLDEN_FIELDS = [
     "full_name", "date_of_birth", "gender", "phone", "email", "address",
     "enrollment_status", "plan_id", "coverage_start", "coverage_end",
     "primary_provider", "last_visit_date", "conditions",
+    "language_pref", "risk_tier", "open_gaps", "last_contact_outcome",
+    "outreach_consent",
 ]
 
 NICKNAMES = {
@@ -163,7 +165,8 @@ def _parse_date(value: Any) -> Optional[date]:
 
 
 def _record_event_time(rec: dict) -> datetime:
-    for key in ("updated_at", "last_contact_at", "last_updated",
+    for key in ("source_updated_at", "updated_at", "last_contact_at",
+                "last_updated",
                 "event_time", "modified_at", "created_at"):
         if rec.get(key):
             return _parse_ts(rec[key])
@@ -246,6 +249,59 @@ def _merge_into(golden: dict, rec: dict, source: str) -> bool:
     return changed
 
 
+
+CONSENT_V2_TO_CANONICAL = {"given": "granted", "withdrawn": "revoked",
+                           "not_recorded": "unknown"}
+
+
+def _normalise_record(rec: dict) -> dict:
+    """Map schema v1 and v2 member records into one internal shape.
+
+    v2 renames/nests fields and sends partial deltas (only changed fields);
+    v1 overlap rows are full records. Both carry source_updated_at, which
+    drives per-field newest-wins merge. Consent values map back to the
+    canonical v1 vocabulary; risk tier is coerced to int.
+    """
+    r = dict(rec)
+    # v1 aliases
+    if not r.get("member_id") and r.get("member_key"):
+        r["member_id"] = r["member_key"]
+    if r.get("preferred_language") and not r.get("language_pref"):
+        r["language_pref"] = r["preferred_language"]
+    # v2 nested fields
+    contact = r.get("contact") or {}
+    if isinstance(contact, dict) and contact.get("phone"):
+        r["phone"] = contact["phone"]
+    risk = r.get("risk") or {}
+    if isinstance(risk, dict) and risk.get("tier") is not None:
+        r["risk_tier"] = risk["tier"]
+    gaps = r.get("gaps") or {}
+    if isinstance(gaps, dict) and gaps.get("open") is not None:
+        r["open_gaps"] = gaps["open"]
+    last_contact = r.get("last_contact") or {}
+    if isinstance(last_contact, dict):
+        if last_contact.get("at"):
+            r["last_contact_at"] = last_contact["at"]
+        if last_contact.get("outcome"):
+            r["last_contact_outcome"] = last_contact["outcome"]
+    consent = r.get("consent") or {}
+    if isinstance(consent, dict):
+        outreach = consent.get("outreach") or {}
+        if isinstance(outreach, dict) and outreach.get("status"):
+            r["outreach_consent"] = CONSENT_V2_TO_CANONICAL.get(
+                str(outreach["status"]).lower(), outreach["status"])
+    enrollment = r.get("enrollment") or {}
+    if isinstance(enrollment, dict) and enrollment.get("status"):
+        r["enrollment_status"] = enrollment["status"]
+    # Coerce risk tier ("3" -> 3)
+    if r.get("risk_tier") is not None:
+        try:
+            r["risk_tier"] = int(r["risk_tier"])
+        except (TypeError, ValueError):
+            r.pop("risk_tier", None)
+    return r
+
+
 def _is_claim(rec: dict, source: str) -> bool:
     return source == "claims" or ("claim_id" in rec and "procedure_code" in rec)
 
@@ -253,9 +309,12 @@ def _is_claim(rec: dict, source: str) -> bool:
 def _validate_member(rec: dict) -> bool:
     if not rec.get("member_id"):
         return False
-    if not (rec.get("full_name") or rec.get("name")):
-        return False
-    return True
+    if rec.get("full_name") or rec.get("name"):
+        return True
+    # Schema v2 partial delta: only changed fields, no name. Accept when it
+    # carries a timestamp and at least one mergeable field.
+    changed = [f for f in GOLDEN_FIELDS if rec.get(f) not in (None, "", [])]
+    return bool(changed and rec.get("source_updated_at"))
 
 
 def _validate_claim(rec: dict) -> bool:
@@ -316,6 +375,11 @@ def _public_record(store: dict, golden_id: str, golden: dict) -> dict:
         "primary_provider": f.get("primary_provider"),
         "last_visit_date": f.get("last_visit_date"),
         "conditions": f.get("conditions") or [],
+        "language_pref": f.get("language_pref"),
+        "risk_tier": f.get("risk_tier"),
+        "open_gaps": f.get("open_gaps") or [],
+        "last_contact_outcome": f.get("last_contact_outcome"),
+        "outreach_consent": f.get("outreach_consent"),
         "sources": sorted(golden["sources"]),
         "source_member_ids": sorted(
             sid for sid, gid in store["aliases"].items() if gid == golden_id),
@@ -371,6 +435,7 @@ async def ingest(request: Request,
             if not isinstance(rec, dict):
                 rejected += 1
                 continue
+            rec = _normalise_record(rec)
             if _is_claim(rec, source):
                 if not _validate_claim(rec):
                     rejected += 1
