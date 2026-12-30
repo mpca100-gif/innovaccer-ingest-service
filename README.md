@@ -117,3 +117,20 @@ materialised view refreshed on claim ingest instead of read-time computation.
 Cut for this exercise: persistence across restarts, fuzzy/phonetic matching
 beyond nicknames, auth beyond tenant header, and audit-trail export — the
 provenance data needed for audit is already tracked per field.
+
+## Schema v2 cutover
+
+Ingest accepts both schema v1 and v2 member records during the overlap and
+normalises them into one internal shape at the boundary: `member_key` →
+`member_id`, `preferred_language` → `language_pref`, `contact.phone` →
+`phone`, `risk.tier` → `risk_tier` (coerced to int), `gaps.open` →
+`open_gaps`, `last_contact.at/outcome`, `enrollment.status` →
+`enrollment_status`, and `consent.outreach.status` mapped back to canonical
+consent values (`given` → `granted`, `withdrawn` → `revoked`,
+`not_recorded` → `unknown`). V2 records are partial deltas — only changed
+fields — so merge is per-field by newest `source_updated_at`, never arrival
+order and never v2-always-wins; an older v1 overlap row cannot overwrite
+newer v2 data and vice versa. Duplicate deltas are idempotent. All Stage 2
+endpoints and the API contract are unchanged; golden records additionally
+expose `language_pref`, `risk_tier`, `open_gaps`, `last_contact_outcome`
+and `outreach_consent`.
